@@ -1,16 +1,17 @@
 import os
+import time
+from io import BytesIO
+
 import pytest
 import requests
-import time
-import tempfile
 import yaml
-from pathlib import Path
-
-from pydicom.dataset import Dataset
+from pydicom import dcmwrite
+from pydicom.dataset import Dataset, FileMetaDataset
+from pydicom.uid import ExplicitVRLittleEndian
 from pynetdicom import AE
 from pynetdicom.sop_class import Verification
 
-from dicom_mcp.config import DicomConfiguration, load_config
+from dicom_mcp.config import load_config
 from dicom_mcp.dicom_client import DicomClient
 
 pytestmark = pytest.mark.integration
@@ -76,11 +77,6 @@ def wait_for_orthanc(max_attempts=10, delay=2):
 @pytest.fixture(scope="session")
 def upload_test_data():
     """Upload a minimal test dataset to Orthanc"""
-    # Import here to avoid circular imports
-    from pydicom import dcmwrite
-    from pydicom.dataset import Dataset, FileMetaDataset
-    from pydicom.uid import ExplicitVRLittleEndian, generate_uid
-    
     # Create a new SOP Instance UID
     sop_instance_uid = "1.2.3.4.5.6.7.8.9.2"
     sop_class_uid = "1.2.840.10008.5.1.4.1.1.1"  # CR Image Storage
@@ -131,37 +127,19 @@ def upload_test_data():
     ds.PhotometricInterpretation = "MONOCHROME2"
     ds.PixelData = bytes([0] * (16 * 16))
     
-    # Save to file
-    import tempfile
-    with tempfile.NamedTemporaryFile(suffix='.dcm', delete=False) as temp:
-        dcmwrite(temp.name, ds)
-        temp_path = temp.name
-    
-    try:
-        # Upload via HTTP
-        with open(temp_path, 'rb') as f:
-            dicom_data = f.read()
-        
-        # Try auth if credentials provided
-        if ORTHANC_USERNAME and ORTHANC_PASSWORD:
-            response = requests.post(
-                f"http://{ORTHANC_HOST}:{ORTHANC_WEB_PORT}/instances",
-                data=dicom_data,
-                auth=(ORTHANC_USERNAME, ORTHANC_PASSWORD),
-                headers={'Content-Type': 'application/dicom'}
-            )
-        else:
-            response = requests.post(
-                f"http://{ORTHANC_HOST}:{ORTHANC_WEB_PORT}/instances",
-                data=dicom_data,
-                headers={'Content-Type': 'application/dicom'}
-            )
-        
-        assert response.status_code == 200, f"Failed to upload: {response.text}"
-        
-    finally:
-        # Clean up
-        os.unlink(temp_path)
+    buffer = BytesIO()
+    dcmwrite(buffer, ds)
+    auth = None
+    if ORTHANC_USERNAME and ORTHANC_PASSWORD:
+        auth = (ORTHANC_USERNAME, ORTHANC_PASSWORD)
+    response = requests.post(
+        f"http://{ORTHANC_HOST}:{ORTHANC_WEB_PORT}/instances",
+        data=buffer.getvalue(),
+        auth=auth,
+        headers={"Content-Type": "application/dicom"},
+        timeout=10,
+    )
+    assert response.status_code == 200, f"Failed to upload: {response.text}"
 
 
 @pytest.fixture(scope="session")
@@ -217,7 +195,7 @@ def test_verify_connection(dicom_client):
     assert "successful" in message.lower() or "success" in message.lower()
 
 
-def test_query_patients(dicom_client):
+def test_query_patients(dicom_client, upload_test_data):
     """Test query_patients using the DICOM client directly"""
     result = dicom_client.query_patient(patient_id="TEST123")
 
@@ -233,17 +211,18 @@ def test_query_patients(dicom_client):
     assert patient_found, "Test patient not found"
 
 
-def test_query_studies(dicom_client):
+def test_query_studies(dicom_client, upload_test_data):
     """Test query_studies using the DICOM client directly"""
     study_uid = _get_test_study_uid(dicom_client)
     assert study_uid is not None
 
 
-def test_query_studies_patient_filters(dicom_client):
+def test_query_studies_patient_filters(dicom_client, upload_test_data):
     """Test query_studies with patient-level filters"""
     result = dicom_client.query_study(
         patient_sex="O",
         patient_birth_date="19700101",
+        additional_attrs=["StudyID"],
     )
 
     assert result is not None
@@ -256,16 +235,19 @@ def test_query_studies_patient_filters(dicom_client):
     assert study_found, "Test study not found with patient filters"
 
 
-def test_query_series(dicom_client):
+def test_query_series(dicom_client, upload_test_data):
     """Test query_series using the DICOM client directly"""
     series_uid = _get_test_series_uid(dicom_client)
     assert series_uid is not None
 
 
-def test_query_instances(dicom_client):
+def test_query_instances(dicom_client, upload_test_data):
     """Test query_instances using the DICOM client directly"""
     series_uid = _get_test_series_uid(dicom_client)
-    result = dicom_client.query_instance(series_instance_uid=series_uid)
+    result = dicom_client.query_instance(
+        series_instance_uid=series_uid,
+        additional_attrs=["InstanceNumber"],
+    )
     
     assert result is not None
     assert isinstance(result, dict)
@@ -284,7 +266,10 @@ def test_query_instances(dicom_client):
 
 
 def _get_test_study_uid(dicom_client: DicomClient) -> str:
-    result = dicom_client.query_study(patient_id="TEST123")
+    result = dicom_client.query_study(
+        patient_id="TEST123",
+        additional_attrs=["StudyID", "StudyInstanceUID"],
+    )
 
     assert result is not None
     assert isinstance(result, dict)
@@ -303,7 +288,10 @@ def _get_test_study_uid(dicom_client: DicomClient) -> str:
 
 def _get_test_series_uid(dicom_client: DicomClient) -> str:
     study_uid = _get_test_study_uid(dicom_client)
-    result = dicom_client.query_series(study_instance_uid=study_uid)
+    result = dicom_client.query_series(
+        study_instance_uid=study_uid,
+        additional_attrs=["SeriesNumber", "SeriesInstanceUID"],
+    )
 
     assert result is not None
     assert isinstance(result, dict)
@@ -331,35 +319,32 @@ def test_get_attribute_presets():
     assert len(ATTRIBUTE_PRESETS) == 2
 
 
-def test_create_server():
+def test_create_server(tmp_path):
     """Test creating the server"""
     # Import here to avoid circular import
     from dicom_mcp import create_dicom_mcp_server
     
     # Use temporary config
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml') as temp:
-        config = {
-            "nodes": {
-                "test": {
-                    "host": "localhost",
-                    "port": 11112,
-                    "ae_title": "TEST",
-                    "description": "Test node"
-                }
-            },
-            "current_node": "test",
-            "calling_aet": "TESTCLIENT"
-        }
-        yaml.dump(config, temp)
-        temp.flush()
+    config_path = tmp_path / "config.yaml"
+    config = {
+        "nodes": {
+            "test": {
+                "host": "localhost",
+                "port": 11112,
+                "ae_title": "TEST",
+                "description": "Test node",
+            }
+        },
+        "current_node": "test",
+        "calling_aet": "TESTCLIENT",
+    }
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    loaded = load_config(str(config_path))
+    assert loaded.current_node == "test"
+    assert loaded.calling_aet_title == "TESTCLIENT"
 
-        loaded = load_config(temp.name)
-        assert loaded.current_node == "test"
-        assert loaded.calling_aet_title == "TESTCLIENT"
-
-        # Should create a server without error
-        server = create_dicom_mcp_server(temp.name)
-        assert server is not None
+    server = create_dicom_mcp_server(str(config_path))
+    assert server is not None
 
 
 if __name__ == "__main__":
